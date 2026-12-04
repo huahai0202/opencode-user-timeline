@@ -1,6 +1,6 @@
 {
   "name": "opencode-user-timeline",
-  "version": "0.2.3",
+  "version": "0.2.5",
   "description": "OpenCode 2 TUI 插件：在会话侧边栏显示用户消息时间线，支持滚轮浏览与点击跳转定位。Sidebar timeline of your messages with scroll & click-to-jump.",
   "license": "MIT",
   "type": "module",
@@ -15,7 +15,7 @@
     "tui"
   ],
   "engines": {
-    "opencode": ">=2.0.2"
+    "opencode": ">=2.4.4"
   },
   "exports": {
     ".": "./dist/index.js",
@@ -30,20 +30,20 @@
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {
-    "@opencode-ai/client": "0.0.0-beta-19271",
-    "@opencode-ai/plugin": "0.0.0-beta-19271"
+    "@opencode/client": "^2.4.4",
+    "@opencode/plugin": "^2.4.4"
   },
   "peerDependencies": {
-    "@opentui/core": ">=0.5.10",
-    "@opentui/solid": ">=0.5.10",
+    "@opentui/core": ">=0.8.0",
+    "@opentui/solid": ">=0.8.0",
     "solid-js": ">=1.9.0"
   },
   "devDependencies": {
     "@babel/cli": "^7.29.7",
     "@babel/core": "^7.29.7",
     "@babel/preset-typescript": "^7.27.1",
-    "@opentui/core": "0.5.11",
-    "@opentui/solid": "0.5.11",
+    "@opentui/core": "^0.9.13",
+    "@opentui/solid": "^0.9.13",
     "@types/node": "^26.0.1",
     "babel-preset-solid": "1.9.12",
     "solid-js": "1.9.12",

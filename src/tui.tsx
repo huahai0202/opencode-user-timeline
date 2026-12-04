@@ -1,11 +1,113 @@
 /** @jsxImportSource @opentui/solid */
 
-import { Plugin } from "@opencode-ai/plugin/tui"
-import type { Context } from "@opencode-ai/plugin/tui/context"
-import type { SessionMessageInfo } from "@opencode-ai/client"
+import { Plugin } from "@opencode/plugin/tui"
+import type { Context } from "@opencode/plugin/tui/context"
+import type { SessionMessageInfo } from "@opencode/client"
+import { MacOSScrollAccel, type ScrollAcceleration } from "@opentui/core"
 import { createEffect, createMemo, createSignal, For, onCleanup, Show, untrack } from "solid-js"
 
 const COMMAND_ID = "user-timeline.toggle"
+
+type Locale = "zh" | "en"
+
+type Messages = {
+  panelTitle: string
+  loadingCount: string
+  loadingMessages: string
+  noMessages: string
+  attachment: (count: number) => string
+  emptyMessage: string
+  locating: string
+  loadFailed: string
+  noNavigable: string
+  rowNotReady: string
+  jumpUnsupported: string
+  commandTitle: string
+  commandDescription: string
+  commandGroup: string
+  shown: string
+  hidden: string
+}
+
+const MESSAGES: Record<Locale, Messages> = {
+  zh: {
+    panelTitle: "◆ 用户节点",
+    loadingCount: "(加载中…)",
+    loadingMessages: "正在加载用户消息…",
+    noMessages: "暂无用户消息",
+    attachment: (count) => `[附件 ×${count}]`,
+    emptyMessage: "(空消息)",
+    locating: "正在定位消息…",
+    loadFailed: "这条消息没能加载出来",
+    noNavigable: "当前会话没有可定位的文本消息",
+    rowNotReady: "消息已加载，但会话行尚未准备好",
+    jumpUnsupported: "当前版本不支持消息跳转",
+    commandTitle: "切换用户消息节点面板",
+    commandDescription: "在会话侧边栏显示/隐藏用户消息节点列表",
+    commandGroup: "用户节点",
+    shown: "用户节点面板：已显示",
+    hidden: "用户节点面板：已隐藏",
+  },
+  en: {
+    panelTitle: "◆ User Nodes",
+    loadingCount: "(loading…)",
+    loadingMessages: "Loading user messages…",
+    noMessages: "No user messages",
+    attachment: (count) => `[${count} attachment${count === 1 ? "" : "s"}]`,
+    emptyMessage: "(empty message)",
+    locating: "Locating message…",
+    loadFailed: "Could not load this message",
+    noNavigable: "No locatable text message in this session",
+    rowNotReady: "Message loaded, but the session row is not ready yet",
+    jumpUnsupported: "Message jump is not supported in this version",
+    commandTitle: "Toggle user message nodes panel",
+    commandDescription: "Show or hide the user message node list in the session sidebar",
+    commandGroup: "User Nodes",
+    shown: "User nodes panel: shown",
+    hidden: "User nodes panel: hidden",
+  },
+}
+
+/** 选项 locale/lang 优先；否则按环境变量、系统区域推断，非中文默认英文。 */
+function detectLocale(context: Context): Locale {
+  const option = context.options.locale ?? context.options.lang
+  if (typeof option === "string") {
+    const value = option.toLowerCase()
+    if (value === "zh" || value.startsWith("zh-")) return "zh"
+    if (value === "en" || value.startsWith("en-")) return "en"
+  }
+  const env =
+    process.env.OPENCODE_LOCALE ??
+    process.env.LC_ALL ??
+    process.env.LC_MESSAGES ??
+    process.env.LANG ??
+    ""
+  if (/^zh/i.test(env)) return "zh"
+  if (/^en/i.test(env)) return "en"
+  try {
+    if (/^zh/i.test(Intl.DateTimeFormat().resolvedOptions().locale)) return "zh"
+  } catch {
+    // 取不到系统区域时走默认值。
+  }
+  return "en"
+}
+
+/**
+ * 面板自建 scrollbox 不会继承宿主的 scroll.speed / scroll.acceleration，
+ * 这里复刻宿主行为：基础 speed 行/格，快速连滚按 MacOSScrollAccel 放大。
+ */
+function createScrollAcceleration(speed: number, acceleration: boolean): ScrollAcceleration {
+  const mac = new MacOSScrollAccel()
+  return {
+    tick(now?: number) {
+      if (!acceleration) return speed
+      return speed * mac.tick(now)
+    },
+    reset() {
+      mac.reset()
+    },
+  }
+}
 
 type Settings = { visible: boolean }
 
@@ -52,22 +154,22 @@ function truncate(value: string, max: number) {
 }
 
 /** 用户消息的首个非空行；纯附件消息显示附件数量。 */
-function summary(message: UserMessage) {
+function summary(message: UserMessage, t: Messages) {
   const line = (message.text ?? "")
     .split("\n")
     .map((item) => item.trim())
     .find((item) => item.length > 0)
   if (line) return line
   const files = message.files?.length ?? 0
-  if (files > 0) return `[附件 ×${files}]`
-  return "(空消息)"
+  if (files > 0) return t.attachment(files)
+  return t.emptyMessage
 }
 
-function timelineNode(message: UserMessage): TimelineNode {
+function timelineNode(message: UserMessage, t: Messages): TimelineNode {
   return {
     id: message.id,
     created: message.time.created,
-    summary: truncate(summary(message), 34),
+    summary: truncate(summary(message, t), 34),
   }
 }
 
@@ -240,7 +342,7 @@ interface MaskControl {
  */
 let jumping = false // 跳转重入保护：一次跳转未完成时忽略新的点击
 
-async function jumpTo(context: Context, sessionID: string, clicked: TimelineNode, mask: MaskControl) {
+async function jumpTo(context: Context, sessionID: string, clicked: TimelineNode, mask: MaskControl, t: Messages) {
   if (jumping) return
   jumping = true
   let masked = false
@@ -254,7 +356,7 @@ async function jumpTo(context: Context, sessionID: string, clicked: TimelineNode
       if (!loaded) {
         await mask.drop()
         masked = false
-        context.ui.toast.show({ message: "这条消息没能加载出来", variant: "warning" })
+        context.ui.toast.show({ message: t.loadFailed, variant: "warning" })
         return
       }
       hosts = hostUsers(context, sessionID)
@@ -266,7 +368,7 @@ async function jumpTo(context: Context, sessionID: string, clicked: TimelineNode
     const targets = hosts.filter(navigable)
     const landing = targets[Math.max(0, targets.length - 1 - steps)]
     if (!landing) {
-      context.ui.toast.show({ message: "当前会话没有可定位的文本消息", variant: "warning" })
+      context.ui.toast.show({ message: t.noNavigable, variant: "warning" })
       return
     }
     let positioned = false
@@ -278,7 +380,7 @@ async function jumpTo(context: Context, sessionID: string, clicked: TimelineNode
         // ensureAllRows；等最终落点的 renderable 出现后，再让起点锚定回调走完两帧。
         const mounted = await waitForRenderable(context, landing.id)
         if (!mounted) {
-          context.ui.toast.show({ message: "消息已加载，但会话行尚未准备好", variant: "warning" })
+          context.ui.toast.show({ message: t.rowNotReady, variant: "warning" })
           return
         }
         await waitForFrames(2)
@@ -287,7 +389,7 @@ async function jumpTo(context: Context, sessionID: string, clicked: TimelineNode
       for (let i = 0; i < steps; i++) context.keymap.dispatch("session.message.user.previous")
       positioned = true
     } catch {
-      context.ui.toast.show({ message: "当前版本不支持消息跳转", variant: "warning" })
+      context.ui.toast.show({ message: t.jumpUnsupported, variant: "warning" })
     }
     if (masked && positioned) {
       // previous 链已在完整 renderable 集合上同步确定终点，再等两帧提交 scrollTo。
@@ -313,7 +415,7 @@ const COLORS = {
 type MaskState = { show: boolean; preview: string }
 
 /** 全屏遮盖层：绝对定位 + 高 zIndex，盖在会话区上（不依赖 dialog，不会被宿主滚动命令清掉）。 */
-function MaskVeil(props: { mask: MaskState }) {
+function MaskVeil(props: { mask: MaskState; t: Messages }) {
   return (
     <Show when={props.mask.show}>
       <box
@@ -330,7 +432,7 @@ function MaskVeil(props: { mask: MaskState }) {
         <box border borderColor={COLORS.accent} paddingLeft={2} paddingRight={2} paddingTop={1} paddingBottom={1} flexDirection="column">
           <box flexDirection="row" gap={1}>
             <text fg={COLORS.accent}>{"◆"}</text>
-            <text fg={COLORS.text}>{"正在定位消息…"}</text>
+            <text fg={COLORS.text}>{props.t.locating}</text>
           </box>
           <text fg={COLORS.muted}>{props.mask.preview}</text>
         </box>
@@ -345,6 +447,8 @@ type PanelProps = {
   visibleRows: number
   scroll: boolean
   mask: MaskControl
+  t: Messages
+  scrollAcceleration: ScrollAcceleration
 }
 
 /** 侧边栏面板：当前会话的用户消息节点列表（固定行高，剩余的可滚轮滚动）。 */
@@ -409,7 +513,7 @@ function UserNodesPanel(props: PanelProps) {
     let mutated = false
     const updates: TimelineNode[] = []
     for (const message of users) {
-      const node = timelineNode(message)
+      const node = timelineNode(message, props.t)
       const existing = current.get(node.id)
       if (!existing) added = true
       else if (!sameTimelineNode(existing, node)) mutated = true
@@ -497,7 +601,7 @@ function UserNodesPanel(props: PanelProps) {
         if (seen.has(message.id)) continue
         seen.add(message.id)
         fresh++
-        if (isUser(message)) collected.set(message.id, timelineNode(message))
+        if (isUser(message)) collected.set(message.id, timelineNode(message, props.t))
       }
       if (!page.next) {
         complete = true
@@ -541,7 +645,7 @@ function UserNodesPanel(props: PanelProps) {
         fresh++
         if (!isUser(message)) continue
         if (known.has(message.id)) overlap = true
-        else collected.set(message.id, timelineNode(message))
+        else collected.set(message.id, timelineNode(message, props.t))
       }
       if (overlap || !page.next || fresh === 0) break
       cursor = page.next
@@ -559,6 +663,7 @@ function UserNodesPanel(props: PanelProps) {
       setInitialReady(false)
       setSelected("")
       prevLocalCount = 0
+      props.scrollAcceleration.reset()
       setPool(new Map())
       mergeLocal(false)
       scheduleFetch("all")
@@ -597,7 +702,7 @@ function UserNodesPanel(props: PanelProps) {
         gap={1}
         onMouseUp={() => {
           setSelected(propsRow.node.id)
-          void jumpTo(props.context, props.sessionID, propsRow.node, props.mask)
+          void jumpTo(props.context, props.sessionID, propsRow.node, props.mask, props.t)
         }}
       >
         <text fg={COLORS.muted}>{formatTime(propsRow.node.created)}</text>
@@ -634,12 +739,12 @@ function UserNodesPanel(props: PanelProps) {
       onMouseDown={focusTimelineScroll}
     >
       <box flexDirection="row" gap={1}>
-        <text fg={COLORS.accent}>{"◆ 用户节点"}</text>
-        <text fg={COLORS.muted}>{initialReady() ? `(${readyNodes().length})` : "(加载中…)"}</text>
+        <text fg={COLORS.accent}>{props.t.panelTitle}</text>
+        <text fg={COLORS.muted}>{initialReady() ? `(${readyNodes().length})` : props.t.loadingCount}</text>
       </box>
       <text fg={COLORS.border}>{"─".repeat(16)}</text>
-      <Show when={initialReady()} fallback={<text fg={COLORS.muted}>{"正在加载用户消息…"}</text>}>
-        <Show when={readyNodes().length > 0} fallback={<text fg={COLORS.muted}>{"暂无用户消息"}</text>}>
+      <Show when={initialReady()} fallback={<text fg={COLORS.muted}>{props.t.loadingMessages}</text>}>
+        <Show when={readyNodes().length > 0} fallback={<text fg={COLORS.muted}>{props.t.noMessages}</text>}>
         <Show
           when={props.scroll}
           fallback={<For each={shownGroups()}>{(group) => <DateGroup group={group} />}</For>}
@@ -654,6 +759,7 @@ function UserNodesPanel(props: PanelProps) {
             alignSelf="stretch"
             stickyScroll
             stickyStart="bottom"
+            scrollAcceleration={props.scrollAcceleration}
             // 嵌套在宿主侧边栏滚动容器中；无论事件命中行、content 还是
             // scrollbox 本身，都在这里截断冒泡，避免外层跟着滚动。
             onMouseScroll={captureTimelineScroll}
@@ -674,6 +780,7 @@ type KeybindsProps = {
   context: Context
   settings: Settings
   update: (mutation: (draft: Settings) => void) => Promise<void>
+  t: Messages
 }
 
 /** 不可见的宿主组件：注册命令与快捷键。 */
@@ -684,9 +791,9 @@ function Keybinds(props: KeybindsProps) {
     commands: [
       {
         id: COMMAND_ID,
-        title: "切换用户消息节点面板",
-        description: "在会话侧边栏显示/隐藏用户消息节点列表",
-        group: "User Nodes",
+        title: props.t.commandTitle,
+        description: props.t.commandDescription,
+        group: props.t.commandGroup,
         bind: "alt+u",
         palette: true,
         slash: { name: "nodes" },
@@ -695,7 +802,7 @@ function Keybinds(props: KeybindsProps) {
             draft.visible = !draft.visible
           })
           props.context.ui.toast.show({
-            message: props.settings.visible ? "用户节点面板：已显示" : "用户节点面板：已隐藏",
+            message: props.settings.visible ? props.t.shown : props.t.hidden,
           })
         },
       },
@@ -709,12 +816,19 @@ function Keybinds(props: KeybindsProps) {
 export default Plugin.define({
   id: "opencode-user-timeline",
   setup(context) {
+    const t = MESSAGES[detectLocale(context)]
     const visibleRows = typeof context.options.visibleRows === "number" && context.options.visibleRows > 0
       ? Math.floor(context.options.visibleRows)
       : 10
     // scroll: false 可关闭滚轮滚动区（退回静态最新 N 行）——
     // scrollbox 经过原生渲染核心，个别 beta 版本上可能不稳定，留一个不动代码的退路。
     const scroll = context.options.scroll !== false
+    // 面板 scrollbox 不继承宿主的 scroll.speed / scroll.acceleration，这里单独配置。
+    const scrollSpeed = typeof context.options.scrollSpeed === "number" && context.options.scrollSpeed > 0
+      ? context.options.scrollSpeed
+      : 3
+    const scrollAccelerate = context.options.scrollAcceleration !== false
+    const scrollAccel = createScrollAcceleration(scrollSpeed, scrollAccelerate)
 
     const [settings, updateSettings] = context.storage.store("settings", {
       initial: { visible: true } satisfies Settings,
@@ -748,8 +862,8 @@ export default Plugin.define({
       append: "app",
       render: () => (
         <>
-          <Keybinds context={context} settings={settings} update={updateSettings} />
-          <MaskVeil mask={mask} />
+          <Keybinds context={context} settings={settings} update={updateSettings} t={t} />
+          <MaskVeil mask={mask} t={t} />
         </>
       ),
     })
@@ -758,7 +872,7 @@ export default Plugin.define({
       append: "sidebar.content",
       render: ({ sessionID }) => (
         <Show when={settings.visible && typeof sessionID === "string" && sessionID.length > 0}>
-          <UserNodesPanel context={context} sessionID={sessionID} visibleRows={visibleRows} scroll={scroll} mask={maskControl} />
+          <UserNodesPanel context={context} sessionID={sessionID} visibleRows={visibleRows} scroll={scroll} mask={maskControl} t={t} scrollAcceleration={scrollAccel} />
         </Show>
       ),
     })
