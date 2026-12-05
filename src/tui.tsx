@@ -271,6 +271,97 @@ function hostUsers(context: Context, sessionID: string): UserMessage[] {
   }
 }
 
+/**
+ * 宿主会话滚动区的最小结构。插件公开 API 不暴露 transcript 的 ScrollBox，
+ * 只能从消息行沿 parent 链向上找到它；这里用鸭子类型，避免跨 @opentui/core 副本时
+ * instanceof 失效。
+ */
+type ScrollBoxLike = {
+  scrollTop: number
+  scrollHeight: number
+  viewport: { height: number }
+  verticalScrollBar: {
+    on(event: "change", listener: () => void): unknown
+    off(event: "change", listener: () => void): unknown
+  }
+  isDestroyed?: boolean
+  parent?: ScrollBoxLike | null
+}
+
+function isScrollBox(value: unknown): value is ScrollBoxLike {
+  if (!value || typeof value !== "object") return false
+  const box = value as Partial<ScrollBoxLike>
+  return (
+    typeof box.scrollTop === "number" &&
+    typeof box.scrollHeight === "number" &&
+    typeof box.viewport?.height === "number" &&
+    typeof box.verticalScrollBar?.on === "function" &&
+    typeof box.verticalScrollBar?.off === "function"
+  )
+}
+
+/** 从消息行向上找最近的 scrollbox（即会话 transcript 的滚动区）。 */
+function findScrollBox(context: Context, id: string): ScrollBoxLike | undefined {
+  let node: unknown
+  try {
+    node = context.renderer.root.findDescendantById(id)
+    while (node && typeof node === "object") {
+      if (isScrollBox(node)) return node
+      node = (node as { parent?: unknown }).parent
+    }
+  } catch {
+    // 渲染树正在销毁或节点已失效。
+  }
+  return undefined
+}
+
+/**
+ * 目标行可能因虚拟滚动还没挂载；先按落点找，再试最早/最新用户消息，
+ * 任意一个已挂载行都能带我们找到同一个 transcript scrollbox。
+ */
+function findTranscriptScrollBox(context: Context, sessionID: string, preferredID: string): ScrollBoxLike | undefined {
+  const candidates = new Set<string>([preferredID])
+  const users = hostUsers(context, sessionID)
+  if (users.length > 0) candidates.add(users[users.length - 1].id)
+  if (users.length > 1) candidates.add(users[0].id)
+  for (const id of candidates) {
+    const box = findScrollBox(context, id)
+    if (box) return box
+  }
+  return undefined
+}
+
+/** 会话区是否已滚到底部（与宿主 awayFromBottom 的边界一致，容忍 1 行取整误差）。 */
+function atBottom(box: ScrollBoxLike) {
+  try {
+    return box.scrollTop >= Math.max(0, box.scrollHeight - box.viewport.height) - 1
+  } catch {
+    return false
+  }
+}
+
+/** 等宿主的跳转滚动落定；只用于校准初始状态，超时后按当前位置继续。 */
+async function waitForScrollSettled(box: ScrollBoxLike, timeout = 300) {
+  try {
+    const deadline = Date.now() + timeout
+    let last = box.scrollTop
+    let stable = 0
+    while (Date.now() < deadline) {
+      await nextFrame()
+      if (box.isDestroyed) return
+      const current = box.scrollTop
+      if (current === last) stable++
+      else {
+        last = current
+        stable = 0
+      }
+      if (stable >= 2) return
+    }
+  } catch {
+    // 滚动区在等待期间被销毁；调用方会再检查 isDestroyed。
+  }
+}
+
 /** 把目标消息逐页加载进宿主缓存，不触碰会话滚动锚。 */
 async function ensureLoaded(context: Context, sessionID: string, id: string): Promise<boolean> {
   const messages = context.data.session.message as PagedHostMessages
@@ -339,10 +430,12 @@ interface MaskControl {
  *
  * 关键：步数必须用宿主当前缓存里的消息列表计算——宿主导航只在这个集合里移动，
  * 用插件的全量列表（服务端历史）会因两边时间差导致光标落偏。
+ *
+ * 返回最终落点的用户消息 id（供调用方定位 transcript scrollbox）；失败时返回 undefined。
  */
 let jumping = false // 跳转重入保护：一次跳转未完成时忽略新的点击
 
-async function jumpTo(context: Context, sessionID: string, clicked: TimelineNode, mask: MaskControl, t: Messages) {
+async function jumpTo(context: Context, sessionID: string, clicked: TimelineNode, mask: MaskControl, t: Messages): Promise<string | undefined> {
   if (jumping) return
   jumping = true
   let masked = false
@@ -397,6 +490,7 @@ async function jumpTo(context: Context, sessionID: string, clicked: TimelineNode
       await mask.drop()
       masked = false
     }
+    return positioned ? landing.id : undefined
   } finally {
     if (masked) await mask.drop()
     jumping = false
@@ -463,6 +557,8 @@ function UserNodesPanel(props: PanelProps) {
   let timelineScroll: { focus: () => void; blur: () => void } | undefined
   let prevLocalCount = 0 // 本地缓存中用户消息数：下降（undo）触发全量重拉
   let initialSessionID = ""
+  let detachBottomWatch: (() => void) | undefined
+  let bottomWatchToken = 0
 
   // 滚轮事件可能命中外层 sidebar 的 scrollbox（尤其是原生 hit grid 暂时没有
   // 命中内部内容时会回退到当前 focus）。面板本身铺满可视宽度并捕获滚轮，
@@ -477,6 +573,57 @@ function UserNodesPanel(props: PanelProps) {
 
   function blurTimelineScroll() {
     timelineScroll?.blur()
+  }
+
+  /** 移除旧的 transcript 回底监听；token 同时让尚未完成的异步挂载失效。 */
+  function clearBottomWatch() {
+    detachBottomWatch?.()
+    detachBottomWatch = undefined
+    bottomWatchToken++
+  }
+
+  /**
+   * #2：宿主点击 "Jump to latest ↓"（或 session.last / 手动滚到底）后，
+   * 侧边栏的 ● 选中标记应自动消失。公开 API 没有滚动事件，这里直接监听
+   * transcript scrollbox 的竖直滚动条 change 事件，只在“离开底部 -> 回到底部”
+   * 的跃迁时清除，避免点击最新节点时高亮刚出现就被清掉。
+   */
+  async function watchBottom(landingID: string, token: number, sessionID: string) {
+    const deadline = Date.now() + 1200
+    let box: ScrollBoxLike | undefined
+    while (Date.now() < deadline) {
+      if (token !== bottomWatchToken || props.sessionID !== sessionID) return
+      box = findTranscriptScrollBox(props.context, sessionID, landingID)
+      if (box) break
+      await nextFrame()
+    }
+    if (!box) return
+
+    // 先让本次跳转自身的 scrollTo 落定，再记录基准位置；
+    // 否则“从上方点击最新节点”会把这次落底误判成用户点击了 Jump to latest。
+    await waitForScrollSettled(box)
+    if (token !== bottomWatchToken || props.sessionID !== sessionID || box.isDestroyed) return
+
+    let wasAtBottom = atBottom(box)
+    const onChange = () => {
+      if (token !== bottomWatchToken) return
+      if (box!.isDestroyed) {
+        clearBottomWatch()
+        return
+      }
+      const nowAtBottom = atBottom(box!)
+      if (!wasAtBottom && nowAtBottom) setSelected("")
+      wasAtBottom = nowAtBottom
+    }
+
+    box.verticalScrollBar.on("change", onChange)
+    detachBottomWatch = () => {
+      try {
+        box!.verticalScrollBar.off("change", onChange)
+      } catch {
+        // 滚动区已销毁时 off 可能抛错，忽略。
+      }
+    }
   }
 
   function finishInitialLoad(sessionID: string) {
@@ -661,6 +808,7 @@ function UserNodesPanel(props: PanelProps) {
     untrack(() => {
       initialSessionID = props.sessionID
       setInitialReady(false)
+      clearBottomWatch()
       setSelected("")
       prevLocalCount = 0
       props.scrollAcceleration.reset()
@@ -683,6 +831,7 @@ function UserNodesPanel(props: PanelProps) {
   const poll = setInterval(() => mergeLocal(true), 20_000)
 
   onCleanup(() => {
+    clearBottomWatch()
     stopListen()
     clearInterval(poll)
   })
@@ -701,8 +850,19 @@ function UserNodesPanel(props: PanelProps) {
         flexDirection="row"
         gap={1}
         onMouseUp={() => {
+          if (jumping) return
+          clearBottomWatch()
+          const token = bottomWatchToken
+          const sessionID = props.sessionID
           setSelected(propsRow.node.id)
           void jumpTo(props.context, props.sessionID, propsRow.node, props.mask, props.t)
+            .then((landingID) => {
+              if (token !== bottomWatchToken || props.sessionID !== sessionID) return
+              // 跳转失败时也挂监听：标记已经落在被点击节点上，之后点 Jump to latest 仍应清除。
+              const preferred = landingID ?? propsRow.node.id
+              void watchBottom(preferred, token, sessionID).catch(() => undefined)
+            })
+            .catch(() => undefined)
         }}
       >
         <text fg={COLORS.muted}>{formatTime(propsRow.node.created)}</text>

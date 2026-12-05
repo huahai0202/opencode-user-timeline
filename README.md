@@ -49,9 +49,11 @@ opencode2 plugin add opencode-user-timeline
   遮盖层用 slot + 绝对定位自绘，
   不走 dialog（宿主滚动命令会关闭 dialog）
 - 被点击节点显示 `●` 高亮
+- **回底自动清除高亮**：点击宿主 `Jump to latest ↓`、执行 `session.last`
+  或手动滚回会话底部后，`●` 标记自动消失（只在“离开底部 → 回到底部”时触发，
+  点击最新节点本身不会把刚出现的高亮清掉）
 - **按日期分组**：跨日会话以日期标题分隔，节点行只显示当天的时分
 - 监听服务端 message/session 事件实时更新，另有 20 秒低频本地轮询兜底
-- 节点标记统一为 `─`，点击选中的那条显示 `●` 高亮
 - 面板显隐状态持久化（`context.storage.store`），重启 TUI 后保留
 - **中英文界面**：按 `locale` 选项或系统区域自动切换，命令名、面板、提示、遮盖层均覆盖
 - 配色固定为 everforest 主题色（绿 `#a7c080`），见 `src/tui.tsx` 顶部 `COLORS`，可自行修改
